@@ -1,10 +1,30 @@
 #!/bin/bash
 
+function git_clone() {
+  git clone --depth 1 $1 $2 || true
+ }
+function git_sparse_clone() {
+  branch="$1" rurl="$2" localdir="$3" && shift 3
+  git clone -b $branch --depth 1 --filter=blob:none --sparse $rurl $localdir
+  cd $localdir
+  git sparse-checkout init --cone
+  git sparse-checkout set $@
+  mv -n $@ ../
+  cd ..
+  rm -rf $localdir
+  }
+function mvdir() {
+mv -n `find $1/* -maxdepth 0 -type d` ./
+rm -rf $1
+}
+
 # 定义快捷拷贝函数
 function cpdir() {
   cp -rf `find $1/* -maxdepth 0 -type d` ./
   rm -rf $1
   }
+
+
 #0 git pull
 git pull
 
@@ -31,6 +51,7 @@ git clone --depth 1 https://github.com/sbwml/luci-app-openlist2 oplist && cpdir 
 #luci-app-mosdns
 #git clone --depth 1 https://github.com/sbwml/luci-app-mosdns openwrt-mos && mv -n openwrt-mos/{*mosdns,v2dat,geo2txt} ./; rm -rf openwrt-mos
 
+
 # Argon Theme (清理其自带的 git/github 记录)
 git clone --depth 1 https://github.com/jerrykuku/luci-theme-argon.git && rm -rf ./luci-theme-argon/.git ./luci-theme-argon/.github
 # git clone --depth 1 https://github.com/jerrykuku/luci-app-argon-config.git && rm -rf ./luci-app-argon-config/.git ./luci-app-argon-config/.github
@@ -47,6 +68,10 @@ sed -i 's|../../luci.mk|$(TOPDIR)/feeds/luci/luci.mk|g' ./luci-app-zerotier/Make
 # 压缩包内路径是: packages-master/net/zerotier/
 # 我们剥离前两层 (packages-master 和 net)，保留 zerotier 目录
 curl -L https://github.com/immortalwrt/packages/archive/refs/heads/master.tar.gz | tar -xz --strip-components=2 --wildcards "*/net/zerotier/"
+
+# luci-app-homeproxy 与 sing-box 必须成对取自同一上游：新版 luci 运行时会硬校验 sing-box >= 1.15，
+# 且依赖其 1.15 配置项与 DNS TCP 补丁，配置 wall 的 1.14.x 会导致插件无法启动
+git_sparse_clone main https://github.com/VIKINGYFY/packages vk-packages luci-app-homeproxy sing-box
 
 # 4. 提交并强制推送
 git add -A
