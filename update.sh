@@ -13,6 +13,7 @@ function git_sparse_clone() {
   cd ..
   rm -rf $localdir
   }
+
 function mvdir() {
 mv -n `find $1/* -maxdepth 0 -type d` ./
 rm -rf $1
@@ -71,7 +72,7 @@ curl -L https://github.com/immortalwrt/packages/archive/refs/heads/master.tar.gz
 
 # luci-app-homeproxy 与 sing-box 必须成对取自同一上游：新版 luci 运行时会硬校验 sing-box >= 1.15， 
 # 且依赖其 1.15 配置项与 DNS TCP 补丁，配置 wall 的 1.14.x 会导致插件无法启动
-mvdir sing-box
+rm -rf ./sing-box
 git_sparse_clone main https://github.com/VIKINGYFY/packages vk-packages luci-app-homeproxy sing-box
 
 # 4. 提交并强制推送
