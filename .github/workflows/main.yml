@@ -31,11 +31,37 @@ jobs:
       # 3. 执行脚本逻辑
       - name: Update Plugins
         run: |
-          # 定义快捷拷贝函数
-          function cpdir() {
-            cp -rf `find $1/* -maxdepth 0 -type d` ./
-            rm -rf $1
-          }
+         #!/bin/bash
+         
+         # 定义克隆函数1
+         function git_clone() {
+          git clone --depth 1 $1 $2 || true
+         }
+         
+         # 定义克隆函数2
+         function git_sparse_clone() {
+          branch="$1" rurl="$2" localdir="$3" && shift 3
+          git clone -b $branch --depth 1 --filter=blob:none --sparse $rurl $localdir
+          cd $localdir
+          git sparse-checkout init --cone
+          git sparse-checkout set $@
+          mv -n $@ ../
+          cd ..
+          rm -rf $localdir
+         }
+
+         #定义移动函数
+         function mvdir() {
+          mv -n `find $1/* -maxdepth 0 -type d` ./
+          rm -rf $1
+         }
+
+         # 定义快捷拷贝函数
+         function cpdir() {
+          cp -rf `find $1/* -maxdepth 0 -type d` ./
+          rm -rf $1
+         }
+
           
           git pull
           # 1. 安全清理：排除掉 .git, .github 以及你的保留文件/目录
