@@ -3,6 +3,7 @@
 function git_clone() {
   git clone --depth 1 $1 $2 || true
  }
+ 
 function git_sparse_clone() {
   branch="$1" rurl="$2" localdir="$3" && shift 3
   git clone -b $branch --depth 1 --filter=blob:none --sparse $rurl $localdir
@@ -71,7 +72,9 @@ sed -i 's|../../luci.mk|$(TOPDIR)/feeds/luci/luci.mk|g' ./luci-app-zerotier/Make
 # 我们剥离前两层 (packages-master 和 net)，保留 zerotier 目录
 curl -L https://github.com/immortalwrt/packages/archive/refs/heads/master.tar.gz | tar -xz --strip-components=2 --wildcards "*/net/zerotier/"
 
-
+# 提取homeproxy
+git clone -b master --single-branch --filter=blob:none  https://github.com/immortalwrt/homeproxy homeproxy && rm -rf ./homeproxy/.github
+ 
 # 4. 提交并强制推送
 git add -A
 git commit -m "Auto Update: $(date "+%Y-%m-%d %H:%M:%S")"
