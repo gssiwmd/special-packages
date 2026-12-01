@@ -78,7 +78,6 @@ jobs:
           #3.homeproxy
           git clone -b master --depth 1  https://github.com/immortalwrt/homeproxy luci-app-homeproxy && rm -rf ./luci-app-homeproxy/.git ./luci-app-homeproxy/.github
           #4. OpenClash
-          #git clone -b master --depth 1 https://github.com/vernesong/OpenClash && cpdir OpenClash
           git clone -b master --depth 1 https://github.com/vernesong/OpenClash && mv -n OpenClash/luci-app-openclash ./; rm -rf OpenClash
 
           # ddnsto
