@@ -76,7 +76,7 @@ jobs:
           #2.momo
           git clone --depth 1 https://github.com/nikkinikki-org/OpenWrt-momo OpenWrt-momo && mv -n OpenWrt-momo/*momo ./ ; rm -rf OpenWrt-momo
           #3.homeproxy
-          # git clone -b master --depth 1  https://github.com/immortalwrt/homeproxy luci-app-homeproxy && rm -rf ./luci-app-homeproxy/.git ./luci-app-homeproxy/.github
+          git clone -b master --depth 1  https://github.com/immortalwrt/homeproxy luci-app-homeproxy && rm -rf ./luci-app-homeproxy/.git ./luci-app-homeproxy/.github
           #4. OpenClash
           git clone -b master --depth 1 https://github.com/vernesong/OpenClash && cpdir OpenClash
 
