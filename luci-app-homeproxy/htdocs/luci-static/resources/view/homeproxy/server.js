@@ -15,6 +15,13 @@
 'require homeproxy as hp';
 'require tools.widgets as widgets';
 
+const callServiceList = rpc.declare({
+	object: 'service',
+	method: 'list',
+	params: ['name'],
+	expect: { '': {} }
+});
+
 const CBIGenValue = form.Value.extend({
 	__name__: 'CBI.GenValue',
 
@@ -33,6 +40,16 @@ const CBIGenValue = form.Value.extend({
 		return node;
 	}
 });
+
+function getServiceStatus() {
+	return L.resolveDefault(callServiceList('homeproxy'), {}).then((res) => {
+		let isRunning = false;
+		try {
+			isRunning = res['homeproxy']['instances']['sing-box-s']['running'];
+		} catch (e) { }
+		return isRunning;
+	});
+}
 
 function renderStatus(isRunning, version) {
 	let spanTemp = '<em><span style="color:%s"><strong>%s (sing-box v%s) %s</strong></span></em>';
@@ -110,32 +127,28 @@ return view.extend({
 		let features = data[1];
 
 		m = new form.Map('homeproxy', _('HomeProxy Server'),
-			_('The modern ImmortalWRT proxy platform for ARM64/AMD64. Powered by Sing-Box/TUN/AI Edition'));
+			_('The modern ImmortalWrt proxy platform for ARM64/AMD64.'));
 
-		let statusNode, statusHTML;
 		s = m.section(form.TypedSection);
 		s.render = function() {
-			statusNode = E('p', { id: 'service_status' }, _('Collecting data...'));
-			if (statusHTML)
-				statusNode.innerHTML = statusHTML;
-			return E('div', { class: 'cbi-section', id: 'status_bar' }, [
-				statusNode
-			]);
-		};
-		function refreshStatus() {
-			return L.resolveDefault(hp.getServiceStatus('sing-box-s')).then((res) => {
-				statusHTML = renderStatus(res, features.version);
-				if (statusNode)
-					statusNode.innerHTML = statusHTML;
+			poll.add(() => {
+				return L.resolveDefault(getServiceStatus()).then((res) => {
+					let view = document.getElementById('service_status');
+					view.innerHTML = renderStatus(res, features.version);
+				});
 			});
+
+			return E('div', { class: 'cbi-section', id: 'status_bar' }, [
+					E('p', { id: 'service_status' }, _('Collecting data...'))
+			]);
 		}
 
-		s = m.section(form.NamedSection, 'server', 'homeproxy', _('Global Settings'));
+		s = m.section(form.NamedSection, 'server', 'homeproxy', _('Global settings'));
 
 		o = s.option(form.Flag, 'enabled', _('Enable'));
 		o.rmempty = false;
 
-		s = m.section(form.GridSection, 'server', _('Server Settings'));
+		s = m.section(form.GridSection, 'server', _('Server settings'));
 		s.addremove = true;
 		s.rowcolors = true;
 		s.sortable = true;
@@ -169,10 +182,10 @@ return view.extend({
 		}
 		o.value('mixed', _('Mixed'));
 		o.value('shadowsocks', _('Shadowsocks'));
-		o.value('socks', _('SOCKS'));
+		o.value('socks', _('Socks'));
 		o.value('trojan', _('Trojan'));
 		if (features.with_quic)
-			o.value('tuic', _('TUIC'));
+			o.value('tuic', _('Tuic'));
 		o.value('vless', _('VLESS'));
 		o.value('vmess', _('VMess'));
 		o.rmempty = false;
@@ -234,17 +247,22 @@ return view.extend({
 		o.modalonly = true;
 
 		/* Hysteria (2) config start */
+		o = s.option(form.ListValue, 'hysteria_protocol', _('Protocol'));
+		o.value('udp');
+		/* WeChat-Video / FakeTCP are unsupported by sing-box currently
+		   o.value('wechat-video');
+		   o.value('faketcp');
+		*/
+		o.default = 'udp';
+		o.depends('type', 'hysteria');
+		o.rmempty = false;
+		o.modalonly = true;
+
 		o = s.option(form.Value, 'hysteria_down_mbps', _('Max download speed'),
 			_('Max download speed in Mbps.'));
 		o.datatype = 'uinteger';
 		o.depends('type', 'hysteria');
 		o.depends('type', 'hysteria2');
-		o.validate = function(section_id, value) {
-			if (section_id && this.section.formvalue(section_id, 'type') === 'hysteria' && !value)
-				return _('Expecting: %s').format(_('non-empty value'));
-
-			return true;
-		}
 		o.modalonly = true;
 
 		o = s.option(form.Value, 'hysteria_up_mbps', _('Max upload speed'),
@@ -252,12 +270,6 @@ return view.extend({
 		o.datatype = 'uinteger';
 		o.depends('type', 'hysteria');
 		o.depends('type', 'hysteria2');
-		o.validate = function(section_id, value) {
-			if (section_id && this.section.formvalue(section_id, 'type') === 'hysteria' && !value)
-				return _('Expecting: %s').format(_('non-empty value'));
-
-			return true;
-		}
 		o.modalonly = true;
 
 		o = s.option(form.ListValue, 'hysteria_auth_type', _('Authentication type'));
@@ -276,7 +288,6 @@ return view.extend({
 		o = s.option(form.ListValue, 'hysteria_obfs_type', _('Obfuscate type'));
 		o.value('', _('Disable'));
 		o.value('salamander', _('Salamander'));
-		o.value('gecko', _('Gecko'));
 		o.depends('type', 'hysteria2');
 		o.modalonly = true;
 
@@ -286,34 +297,30 @@ return view.extend({
 		o.depends({'type': 'hysteria2', 'hysteria_obfs_type': /[\s\S]/});
 		o.modalonly = true;
 
-		o = s.option(form.Value, 'hysteria_stream_receive_window', _('QUIC stream receive window'),
+		o = s.option(form.Value, 'hysteria_recv_window_conn', _('QUIC stream receive window'),
 			_('The QUIC stream-level flow control window for receiving data.'));
 		o.datatype = 'uinteger';
 		o.default = '67108864';
 		o.depends('type', 'hysteria');
-		o.depends('type', 'hysteria2');
 		o.modalonly = true;
 
-		o = s.option(form.Value, 'hysteria_connection_receive_window', _('QUIC connection receive window'),
+		o = s.option(form.Value, 'hysteria_recv_window_client', _('QUIC connection receive window'),
 			_('The QUIC connection-level flow control window for receiving data.'));
 		o.datatype = 'uinteger';
 		o.default = '15728640';
 		o.depends('type', 'hysteria');
-		o.depends('type', 'hysteria2');
 		o.modalonly = true;
 
-		o = s.option(form.Value, 'hysteria_max_concurrent_streams', _('QUIC maximum concurrent bidirectional streams'),
+		o = s.option(form.Value, 'hysteria_max_conn_client', _('QUIC maximum concurrent bidirectional streams'),
 			_('The maximum number of QUIC concurrent bidirectional streams that a peer is allowed to open.'));
 		o.datatype = 'uinteger';
 		o.default = '1024';
 		o.depends('type', 'hysteria');
-		o.depends('type', 'hysteria2');
 		o.modalonly = true;
 
-		o = s.option(form.Flag, 'hysteria_disable_path_mtu_discovery', _('Disable path MTU discovery'),
+		o = s.option(form.Flag, 'hysteria_disable_mtu_discovery', _('Disable Path MTU discovery'),
 			_('Disables Path MTU Discovery (RFC 8899). Packets will then be at most 1252 (IPv4) / 1232 (IPv6) bytes in size.'));
 		o.depends('type', 'hysteria');
-		o.depends('type', 'hysteria2');
 		o.modalonly = true;
 
 		o = s.option(form.Flag, 'hysteria_ignore_client_bandwidth', _('Ignore client bandwidth'),
@@ -322,7 +329,7 @@ return view.extend({
 		o.modalonly = true;
 
 		o = s.option(form.Value, 'hysteria_masquerade', _('Masquerade'),
-			_('HTTP/3 server behavior when authentication fails.<br/>A 404 page will be returned if empty.'));
+			_('HTTP3 server behavior when authentication fails.<br/>A 404 page will be returned if empty.'));
 		o.depends('type', 'hysteria2');
 		o.modalonly = true;
 		/* Hysteria (2) config end */
@@ -335,7 +342,7 @@ return view.extend({
 		o.depends('type', 'shadowsocks');
 		o.modalonly = true;
 
-		/* TUIC config start */
+		/* Tuic config start */
 		o = s.option(CBIGenValue, 'uuid', _('UUID'));
 		o.password = true;
 		o.depends('type', 'tuic');
@@ -372,7 +379,7 @@ return view.extend({
 		o.default = '10';
 		o.depends('type', 'tuic');
 		o.modalonly = true;
-		/* TUIC config end */
+		/* Tuic config end */
 
 		/* VLESS / VMess config start */
 		o = s.option(form.ListValue, 'vless_flow', _('Flow'));
@@ -503,7 +510,7 @@ return view.extend({
 
 		if (features.hp_has_tcp_brutal) {
 			o = s.option(form.Flag, 'multiplex_brutal', _('Enable TCP Brutal'),
-				_('Enable TCP Brutal congestion control algorithm.'));
+				_('Enable TCP Brutal congestion control algorithm'));
 			o.depends('multiplex', '1');
 			o.modalonly = true;
 
@@ -536,14 +543,9 @@ return view.extend({
 		o.validate = function(section_id, value) {
 			if (section_id) {
 				let type = this.map.lookupOption('type', section_id)[0].formvalue(section_id);
-				let network_options = this.map.lookupOption('network', section_id);
-				let network = network_options?.[0]?.formvalue(section_id);
-				let transport_options = this.map.lookupOption('transport', section_id);
-				let transport = transport_options?.[0]?.formvalue(section_id);
 				let tls = this.map.findElement('id', 'cbid.homeproxy.%s.tls'.format(section_id)).firstElementChild;
 
-				if (['hysteria', 'hysteria2', 'tuic'].includes(type) ||
-				    (type === 'naive' && network !== 'tcp') || transport === 'quic') {
+				if (['hysteria', 'hysteria2', 'tuic'].includes(type)) {
 					tls.checked = true;
 					tls.disabled = true;
 				} else {
@@ -567,7 +569,7 @@ return view.extend({
 
 		o = s.option(form.ListValue, 'tls_min_version', _('Minimum TLS version'),
 			_('The minimum TLS version that is acceptable.'));
-		o.value('', _('Default'));
+		o.value('', _('default'));
 		for (let i of hp.tls_versions)
 			o.value(i);
 		o.depends('tls', '1');
@@ -575,7 +577,7 @@ return view.extend({
 
 		o = s.option(form.ListValue, 'tls_max_version', _('Maximum TLS version'),
 			_('The maximum TLS version that is acceptable.'));
-		o.value('', _('Default'));
+		o.value('', _('default'));
 		for (let i of hp.tls_versions)
 			o.value(i);
 		o.depends('tls', '1');
@@ -630,15 +632,15 @@ return view.extend({
 			o.rmempty = false;
 			o.modalonly = true;
 
-			o = s.option(form.Flag, 'tls_dns01_challenge', _('DNS-01 challenge'))
+			o = s.option(form.Flag, 'tls_dns01_challenge', _('DNS01 challenge'))
 			o.depends('tls_acme', '1');
 			o.modalonly = true;
 
 			o = s.option(form.ListValue, 'tls_dns01_provider', _('DNS provider'));
-			o.value('alidns', _('AliDNS'));
-			o.value('cfdns', _('Cloudflare'));
+			o.value('alidns', _('Alibaba Cloud DNS'));
+			o.value('cloudflare', _('Cloudflare'));
 			o.depends('tls_dns01_challenge', '1');
-			o.default = 'cfdns';
+			o.default = 'cloudflare';
 			o.rmempty = false;
 			o.modalonly = true;
 
@@ -661,7 +663,7 @@ return view.extend({
 
 			o = s.option(form.Value, 'tls_dns01_cf_api_token', _('API token'));
 			o.password = true;
-			o.depends('tls_dns01_provider', 'cfdns');
+			o.depends('tls_dns01_provider', 'cloudflare');
 			o.rmempty = false;
 			o.modalonly = true;
 
@@ -685,7 +687,7 @@ return view.extend({
 			o.depends('tls_dns01_challenge', '0');
 			o.modalonly = true;
 
-			o = s.option(form.Flag, 'tls_acme_external_account', _('External account binding'),
+			o = s.option(form.Flag, 'tls_acme_external_account', _('External Account Binding'),
 				_('EAB (External Account Binding) contains information necessary to bind or map an ACME account to some other account known by the CA.' +
 				'<br/>External account bindings are "used to associate an ACME account with an existing account in a non-ACME system, such as a CA customer database.'));
 			o.depends('tls_acme', '1');
@@ -786,7 +788,7 @@ return view.extend({
 		o.inputstyle = 'action';
 		o.inputtitle = _('Upload...');
 		o.depends({'tls': '1', 'tls_key_path': '/etc/homeproxy/certs/server_privatekey.pem'});
-		o.onclick = L.bind(hp.uploadCertificate, this, _('Private key'), 'server_privatekey');
+		o.onclick = L.bind(hp.uploadCertificate, this, _('private key'), 'server_privatekey');
 		o.modalonly = true;
 
 		o = s.option(form.TextValue, 'tls_ech_key', _('ECH key'));
@@ -845,11 +847,11 @@ return view.extend({
 		o.depends({'network': 'udp', '!reverse': true});
 		o.modalonly = true;
 
-		o = s.option(form.Flag, 'tcp_multi_path', _('TCP multi-path'));
+		o = s.option(form.Flag, 'tcp_multi_path', _('MultiPath TCP'));
 		o.depends({'network': 'udp', '!reverse': true});
 		o.modalonly = true;
 
-		o = s.option(form.Flag, 'udp_fragment', _('UDP fragment'),
+		o = s.option(form.Flag, 'udp_fragment', _('UDP Fragment'),
 			_('Enable UDP fragmentation.'));
 		o.depends({'network': 'tcp', '!reverse': true});
 		o.modalonly = true;
@@ -880,9 +882,6 @@ return view.extend({
 		o.modalonly = true;
 		/* Extra settings end */
 
-		return m.render().then((node) => {
-			poll.add(refreshStatus);
-			return refreshStatus().then(() => node);
-		});
+		return m.render();
 	}
 });
