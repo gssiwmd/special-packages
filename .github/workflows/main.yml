@@ -68,13 +68,16 @@ jobs:
           # 使用 ls -A 配合 grep 是为了防止 find 命令在某些环境下误触隐藏的 .github 文件夹
           ls -A | grep -vE '\.git|\.github|iptv|README.md|update.sh|_config.yml' | xargs rm -rf 
 
-          # --- 开始下载插件 ---
+          # --- 开始下载代理插件 ---
 
-          # Passwall & Packages
+          #1.Passwall & Packages
           # git clone --depth 1 https://github.com/Openwrt-Passwall/openwrt-passwall && cpdir openwrt-passwall
           # git clone --depth 1 https://github.com/Openwrt-Passwall/openwrt-passwall-packages && cpdir openwrt-passwall-packages
-
-          # OpenClash
+          #3.momo
+          git clone --depth 1 https://github.com/nikkinikki-org/OpenWrt-momo OpenWrt-momo && mv -n OpenWrt-momo/*momo ./ ; rm -rf OpenWrt-momo
+          #3.homeproxy
+          # git clone -b master --depth 1  https://github.com/immortalwrt/homeproxy luci-app-homeproxy && rm -rf ./luci-app-homeproxy/.git ./luci-app-homeproxy/.github
+          #4. OpenClash
           git clone -b master --depth 1 https://github.com/vernesong/OpenClash && cpdir OpenClash
 
           # ddnsto
@@ -91,10 +94,6 @@ jobs:
           git clone --depth 1 https://github.com/jerrykuku/luci-theme-argon.git && rm -rf ./luci-theme-argon/.git ./luci-theme-argon/.github
           # git clone --depth 1 https://github.com/jerrykuku/luci-app-argon-config.git && rm -rf ./luci-app-argon-config/.git ./luci-app-argon-config/.github
 
-          # nikki
-          # git clone --depth 1 https://github.com/nikkinikki-org/OpenWrt-momo OpenWrt-momo && mv -n OpenWrt-momo/*momo ./ ; rm -rf OpenWrt-momo
-          # git clone --depth 1 https://github.com/nikkinikki-org/OpenWrt-nikki OpenWrt-nikki && mv -n OpenWrt-nikki/*nikki ./ ; rm -rf OpenWrt-nikki
-
           # --- 特殊提取：ZeroTier (使用 Tar 方式直接提取特定目录) ---
           
           # 提取 luci-app-zerotier (界面)
@@ -106,8 +105,6 @@ jobs:
            # 我们剥离前两层 (packages-master 和 net)，保留 zerotier 目录
           curl -L https://github.com/immortalwrt/packages/archive/refs/heads/master.tar.gz | tar -xz --strip-components=2 --wildcards "*/net/zerotier/"
 
-          # 提取homeproxy
-          # git clone -b master --depth 1  https://github.com/immortalwrt/homeproxy luci-app-homeproxy && rm -rf ./luci-app-homeproxy/.git ./luci-app-homeproxy/.github
       
       # 4. 提交并强制推送
       - name: Push Changes
