@@ -88,7 +88,7 @@ jobs:
           git clone --depth 1 https://github.com/sbwml/luci-app-openlist2 oplist && cpdir oplist
           
           # luci-app-mosdns 
-          #git clone --depth 1 https://github.com/sbwml/luci-app-mosdns openwrt-mos && mv -n openwrt-mos/{*mosdns,v2dat,geo2txt} ./; rm -rf openwrt-mos
+          git clone --depth 1 https://github.com/sbwml/luci-app-mosdns openwrt-mos && mv -n openwrt-mos/{*mosdns,geo2txt} ./; rm -rf openwrt-mos
           
           # Argon Theme (清理其自带的 git/github 记录)
           git clone --depth 1 https://github.com/jerrykuku/luci-theme-argon.git && rm -rf ./luci-theme-argon/.git ./luci-theme-argon/.github
@@ -105,6 +105,9 @@ jobs:
            # 我们剥离前两层 (packages-master 和 net)，保留 zerotier 目录
           curl -L https://github.com/immortalwrt/packages/archive/refs/heads/master.tar.gz | tar -xz --strip-components=2 --wildcards "*/net/zerotier/"
 
+          # sing-box 1.15 把 independent_cache / store_rdrc 从警告升级为 FATAL，momo 默认值仍开启会导致内核启动失败
+          sed -i -e "s/option 'dns_independent_cache' '1'/option 'dns_independent_cache' '0'/" \
+           -e "s/option 'cache_store_rdrc' '1'/option 'cache_store_rdrc' '0'/" momo/files/momo.conf
       
       # 4. 提交并强制推送
       - name: Push Changes
