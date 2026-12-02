@@ -4,36 +4,22 @@
 
 include $(TOPDIR)/rules.mk
 
-PKG_NAME:=luci-app-homeproxy
-PKG_VERSION:=20261130
-PKG_RELEASE:=1
-PKG_PO_VERSION:=$(PKG_VERSION)-r$(PKG_RELEASE)
-
-LUCI_TITLE:=The modern ImmortalWRT proxy platform for ARM64/AMD64. Powered by Sing-Box/TUN/AI Edition
+LUCI_TITLE:=The modern ImmortalWrt proxy platform for ARM64/AMD64
+LUCI_PKGARCH:=all
 LUCI_DEPENDS:= \
-	+luci-base \
 	+sing-box \
 	+firewall4 \
-	+kmod-tun \
-	+kmod-nft-queue \
-	+curl \
-	+flock \
-	+unzip \
-	+ucode-mod-digest \
-	+ucode-mod-math \
-	+ucode-mod-uloop
-LUCI_EXTRA_DEPENDS:=sing-box (>=1.15.0_alpha13-r2)
-LUCI_PKGARCH:=all
+	+kmod-nft-tproxy \
+	+ucode-mod-digest
 
-define Package/$(PKG_NAME)/conffiles
+PKG_NAME:=luci-app-homeproxy
+
+define Package/luci-app-homeproxy/conffiles
 /etc/config/homeproxy
-/etc/homeproxy/cache/
 /etc/homeproxy/certs/
-/etc/homeproxy/dashboard/
 /etc/homeproxy/ruleset/
-/etc/homeproxy/tailscale/
-/etc/homeproxy/resources/
-/etc/homeproxy/diversion/
+/etc/homeproxy/resources/direct_list.txt
+/etc/homeproxy/resources/proxy_list.txt
 endef
 
 include $(TOPDIR)/feeds/luci/luci.mk
