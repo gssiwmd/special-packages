@@ -67,6 +67,10 @@ sed -i 's|../../luci.mk|$(TOPDIR)/feeds/luci/luci.mk|g' ./luci-app-zerotier/Make
 # 我们剥离前两层 (packages-master 和 net)，保留 zerotier 目录
 curl -L https://github.com/immortalwrt/packages/archive/refs/heads/master.tar.gz | tar -xz --strip-components=2 --wildcards "*/net/zerotier/"
 
+# sing-box 1.15 把 independent_cache / store_rdrc 从警告升级为 FATAL，momo 默认值仍开启会导致内核启动失败
+sed -i -e "s/option 'dns_independent_cache' '1'/option 'dns_independent_cache' '0'/" \
+       -e "s/option 'cache_store_rdrc' '1'/option 'cache_store_rdrc' '0'/" momo/files/momo.conf
+
 # 4. 提交并强制推送
 - name: Push Changes
   run: |
