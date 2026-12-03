@@ -71,7 +71,7 @@ git clone --depth 1 https://github.com/linkease/nas-packages-luci.git \
 git clone --depth 1 https://github.com/sbwml/luci-app-openlist2 oplist && cpdir oplist
 
 # luci-app-mosdns
-# git clone --depth 1 https://github.com/sbwml/luci-app-mosdns openwrt-mos && mv -n openwrt-mos/{*mosdns,geo2txt} ./; rm -rf openwrt-mos
+git clone --depth 1 https://github.com/sbwml/luci-app-mosdns openwrt-mos && mv -n openwrt-mos/{*mosdns,geo2txt} ./; rm -rf openwrt-mos
 
 # Argon Theme (清理其自带的 git/github 记录)
 git clone --depth 1 https://github.com/jerrykuku/luci-theme-argon.git \
