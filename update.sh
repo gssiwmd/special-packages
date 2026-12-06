@@ -42,8 +42,8 @@ find . -mindepth 1 -maxdepth 1 \
 # --- 开始下载代理插件 ---
 
 # 1. Passwall & Packages
-# git clone --depth 1 https://github.com/Openwrt-Passwall/openwrt-passwall && cpdir openwrt-passwall
-# git clone --depth 1 https://github.com/Openwrt-Passwall/openwrt-passwall-packages && cpdir openwrt-passwall-packages
+git clone --depth 1 https://github.com/Openwrt-Passwall/openwrt-passwall && cpdir openwrt-passwall
+git clone --depth 1 https://github.com/Openwrt-Passwall/openwrt-passwall-packages && cpdir openwrt-passwall-packages
 
 # 2. momo
 git clone --depth 1 https://github.com/nikkinikki-org/OpenWrt-momo OpenWrt-momo \
