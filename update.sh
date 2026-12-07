@@ -1,5 +1,5 @@
 #!/bin/bash
-
+## 拉取或者更新相关插件
 # 定义克隆函数1
 function git_clone() {
   git clone --depth 1 "$1" "$2" || true
