@@ -3,8 +3,8 @@ name: Auto Sync Plugins
 on:
   workflow_dispatch:
   schedule:
-    # 每天北京时间 04:00 (UTC 20:00)
-    - cron: '0 20 * * *'
+    # 每天北京时间 00:00 (UTC 16:00)
+    - cron: '0 16 * * *'
 
 # Actions 需要写权限来提交并推送
 permissions:
