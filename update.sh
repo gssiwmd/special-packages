@@ -45,20 +45,16 @@ find . -mindepth 1 -maxdepth 1 \
 git clone --depth 1 https://github.com/Openwrt-Passwall/openwrt-passwall && cpdir openwrt-passwall
 git clone --depth 1 https://github.com/Openwrt-Passwall/openwrt-passwall-packages && cpdir openwrt-passwall-packages
 
-# 2. momo
-git clone --depth 1 https://github.com/nikkinikki-org/OpenWrt-momo OpenWrt-momo \
-  && find OpenWrt-momo -maxdepth 1 -name '*momo*' -exec mv -n {} ./ \; \
-  ; rm -rf OpenWrt-momo
-
 # 3. homeproxy
 it clone -b master --depth 1 https://github.com/immortalwrt/homeproxy luci-app-homeproxy \
   && rm -rf ./luci-app-homeproxy/.git ./luci-app-homeproxy/.github
 
-# 4. OpenClash
+# 3. OpenClash
 git clone -b master --depth 1 https://github.com/vernesong/OpenClash \
   && mv -n OpenClash/luci-app-openclash ./ \
   ; rm -rf OpenClash
 
+# --- 开始下载其他插件 ---
 # ddnsto
 git clone --depth 1 https://github.com/linkease/nas-packages.git \
   && cp -rf ./nas-packages/network/services/ddnsto . \
