@@ -51,8 +51,8 @@ git clone --depth 1 https://github.com/nikkinikki-org/OpenWrt-momo OpenWrt-momo 
   ; rm -rf OpenWrt-momo
 
 # 3. homeproxy
-# 且依赖其 1.15 配置项与 DNS TCP 补丁，配置 wall 的 1.14.x 会导致插件无法启动
-git_sparse_clone main https://github.com/VIKINGYFY/packages vk-packages luci-app-homeproxy sing-box
+it clone -b master --depth 1 https://github.com/immortalwrt/homeproxy luci-app-homeproxy \
+  && rm -rf ./luci-app-homeproxy/.git ./luci-app-homeproxy/.github
 
 # 4. OpenClash
 git clone -b master --depth 1 https://github.com/vernesong/OpenClash \
