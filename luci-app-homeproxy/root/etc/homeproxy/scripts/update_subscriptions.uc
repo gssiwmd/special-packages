@@ -8,16 +8,16 @@
 'use strict';
 
 import { md5 } from 'digest';
-import { open } from 'fs';
+import { mkdtemp, open, readfile, rmdir, unlink } from 'fs';
 import { connect } from 'ubus';
 import { cursor } from 'uci';
 
-import { urldecode, urlencode } from 'luci.http';
-
 import {
-	wGET, decodeBase64Str, getTime, isEmpty, parseURL,
-	validation, HP_DIR, RUN_DIR
+	getTime, isBinary, isEmpty, normalizeList, shellQuote,
+	reconcileUrltestNodes, reserveUniqueLabel, synchronizeNodeLabels, RUN_DIR
 } from 'homeproxy';
+import { realityFingerprint } from 'protocol';
+import { decodeSubscription, parseSubscriptionNode } from 'subscription_parser';
 
 /* UCI config start */
 const uci = cursor();
@@ -25,47 +25,27 @@ const uci = cursor();
 const uciconfig = 'homeproxy';
 uci.load(uciconfig);
 
-const ucimain = 'config',
+const uciinfra = 'infra',
       ucinode = 'node',
       ucisubscription = 'subscription';
 
 const allow_insecure = uci.get(uciconfig, ucisubscription, 'allow_insecure') || '0',
       filter_mode = uci.get(uciconfig, ucisubscription, 'filter_nodes') || 'disabled',
-      filter_keywords = uci.get(uciconfig, ucisubscription, 'filter_keywords') || [],
+      filter_keywords = normalizeList(uci.get(uciconfig, ucisubscription, 'filter_keywords')),
       packet_encoding = uci.get(uciconfig, ucisubscription, 'packet_encoding') || 'xudp',
-      subscription_urls = uci.get(uciconfig, ucisubscription, 'subscription_url') || [],
+      subscription_urls = normalizeList(uci.get(uciconfig, ucisubscription, 'subscription_url')),
       user_agent = uci.get(uciconfig, ucisubscription, 'user_agent'),
       via_proxy = uci.get(uciconfig, ucisubscription, 'update_via_proxy') || '0';
+const mixed_port = int(uci.get(uciconfig, uciinfra, 'mixed_port')) || 5330;
+const update_proxy = (via_proxy === '1') ? `http://127.0.0.1:${mixed_port}` : null;
+const service_running = system('/etc/init.d/homeproxy running >/dev/null 2>&1') === 0;
 
-const routing_mode = uci.get(uciconfig, ucimain, 'routing_mode') || 'bypass_mainalnd_china';
-let main_node, main_udp_node;
-if (routing_mode !== 'custom') {
-	main_node = uci.get(uciconfig, ucimain, 'main_node') || 'nil';
-	main_udp_node = uci.get(uciconfig, ucimain, 'main_udp_node') || 'nil';
-}
 /* UCI config end */
-
-/* String helper start */
-function filter_check(name) {
-	if (isEmpty(name) || filter_mode === 'disabled' || isEmpty(filter_keywords))
-		return false;
-
-	let ret = false;
-	for (let i in filter_keywords) {
-		const patten = regexp(i);
-		if (match(name, patten))
-			ret = true;
-	}
-	if (filter_mode === 'whitelist')
-		ret = !ret;
-
-	return ret;
-}
-/* String helper end */
 
 /* Common var start */
 const node_cache = {},
-      node_result = [];
+      node_result = [],
+      reconcile_group = {};
 
 const ubus = connect();
 const sing_features = ubus.call('luci.homeproxy', 'singbox_get_features', {}) || {};
@@ -73,600 +53,381 @@ const sing_features = ubus.call('luci.homeproxy', 'singbox_get_features', {}) ||
 
 /* Log */
 system(`mkdir -p ${RUN_DIR}`);
+const node_log = open(RUN_DIR + '/subscription-nodes.log', 'w', 0600);
+const node_log_limit = 256 * 1024;
+let node_log_size = 0, node_log_truncated = false;
+
+function log_node_detail(line) {
+	if (!node_log || node_log_truncated)
+		return;
+	line = replace(line, /[[:cntrl:]]/g, ' ') + '\n';
+	try {
+		if (node_log_size + length(line) > node_log_limit - 50) {
+			node_log.write('Node information truncated at 256 KiB.\n');
+			node_log_truncated = true;
+			return;
+		}
+		if (node_log.write(line) !== length(line))
+			node_log_truncated = true;
+		node_log_size += length(line);
+	} catch (e) {
+		node_log_truncated = true;
+	}
+}
+
+function subscription_origin(url) {
+	const parts = match(url, /^(https?):\/\/([^\/?#[:space:]@]*@)?(\[[0-9a-f:.]+\]|[a-z0-9._-]+)(:[0-9]{1,5})?([\/?#]|$)/i);
+	return parts ? lc(parts[1]) + '://' + parts[3] + (parts[4] || '') + '/' : '(unknown origin)';
+}
+
+function describe_node(node) {
+	const label = substr(node.label || '(unnamed node)', 0, 160);
+	const address = index(node.address || '', ':') >= 0 ? '[' + node.address + ']' : node.address;
+	return label + (address ? sprintf(' [%s %s:%s]', node.type, address, node.port) : '');
+}
+
 function log(...args) {
 	const logfile = open(`${RUN_DIR}/homeproxy.log`, 'a');
-	logfile.write(`${getTime()} [SUBSCRIBE] ${join(' ', args)}\n`);
+	if (!logfile)
+		return;
+
+	try {
+		logfile.write(`${getTime()} [SUBSCRIBE] ${join(' ', args)}\n`);
+	} catch (e) {
+		/* Logging must not abort subscription processing. */
+	}
 	logfile.close();
 }
 
-function service_action(action) {
-	return system([ '/etc/init.d/homeproxy', action ]);
+function log_error(prefix, error) {
+	const error_type = error?.type || 'Error';
+	const error_message = replace(error?.message || 'unknown error', /[[:cntrl:]]/g, ' ');
+
+	log(sprintf('%s: %s: %s', prefix, error_type, substr(error_message, 0, 160)));
 }
 
-function parse_uri(uri) {
-	let config, url, params;
+let node_rejections = {}, node_rejection;
+function reject_node(reason) {
+	node_rejections[reason] = (node_rejections[reason] || 0) + 1;
+	node_rejection = reason;
+	return null;
+}
 
-	if (type(uri) === 'object') {
-		if (uri.nodetype === 'sip008') {
-			/* https://shadowsocks.org/guide/sip008.html */
-			config = {
-				label: uri.remarks,
-				type: 'shadowsocks',
-				address: uri.server,
-				port: uri.server_port,
-				shadowsocks_encrypt_method: uri.method,
-				password: uri.password,
-				shadowsocks_plugin: uri.plugin,
-				shadowsocks_plugin_opts: uri.plugin_opts
-			};
-		}
-	} else if (type(uri) === 'string') {
-		uri = split(trim(uri), '://');
-
-		switch (uri[0]) {
-		case 'anytls':
-			/* https://github.com/anytls/anytls-go/blob/v0.0.8/docs/uri_scheme.md */
-			url = parseURL('http://' + uri[1]) || {};
-			params = url.searchParams || {};
-
-			config = {
-				label: url.hash ? urldecode(url.hash) : null,
-				type: 'anytls',
-				address: url.hostname,
-				port: url.port,
-				password: urldecode(url.username),
-				tls: '1',
-				tls_sni: params.sni,
-				tls_insecure: (params.insecure === '1') ? '1' : '0'
-			};
-
-			break;
-		case 'http':
-		case 'https':
-			url = parseURL('http://' + uri[1]) || {};
-
-			config = {
-				label: url.hash ? urldecode(url.hash) : null,
-				type: 'http',
-				address: url.hostname,
-				port: url.port,
-				username: url.username ? urldecode(url.username) : null,
-				password: url.password ? urldecode(url.password) : null,
-				tls: (uri[0] === 'https') ? '1' : '0'
-			};
-
-			break;
-		case 'hysteria':
-			/* https://github.com/HyNetwork/hysteria/wiki/URI-Scheme */
-			url = parseURL('http://' + uri[1]) || {};
-			params = url.searchParams || {};
-
-			if (!sing_features.with_quic || (params.protocol && params.protocol !== 'udp')) {
-				log(sprintf('Skipping unsupported %s node: %s.', uri[0], urldecode(url.hash) || url.hostname));
-				if (!sing_features.with_quic)
-					log(sprintf('Please rebuild sing-box with %s support!', 'QUIC'));
-
-				return null;
-			}
-
-			config = {
-				label: url.hash ? urldecode(url.hash) : null,
-				type: 'hysteria',
-				address: url.hostname,
-				port: url.port,
-				hysteria_protocol: params.protocol || 'udp',
-				hysteria_auth_type: params.auth ? 'string' : null,
-				hysteria_auth_payload: params.auth,
-				hysteria_obfs_password: params.obfsParam,
-				hysteria_down_mbps: params.downmbps,
-				hysteria_up_mbps: params.upmbps,
-				tls: '1',
-				tls_insecure: (params.insecure in ['true', '1']) ? '1' : '0',
-				tls_sni: params.peer,
-				tls_alpn: params.alpn
-			};
-
-			break;
-		case 'hysteria2':
-		case 'hy2':
-			/* https://v2.hysteria.network/docs/developers/URI-Scheme/ */
-			url = parseURL('http://' + uri[1]) || {};
-			params = url.searchParams || {};
-
-			if (!sing_features.with_quic) {
-				log(sprintf('Skipping unsupported %s node: %s.', uri[0], urldecode(url.hash) || url.hostname));
-				log(sprintf('Please rebuild sing-box with %s support!', 'QUIC'));
-				return null;
-			}
-
-			config = {
-				label: url.hash ? urldecode(url.hash) : null,
-				type: 'hysteria2',
-				address: url.hostname,
-				port: url.port,
-				password: url.username ? (
-					urldecode(url.username + (url.password ? (':' + url.password) : ''))
-				) : null,
-				hysteria_obfs_type: params.obfs,
-				hysteria_obfs_password: params['obfs-password'],
-				tls: '1',
-				tls_insecure: (params.insecure === '1') ? '1' : '0',
-				tls_sni: params.sni
-			};
-
-			break;
-		case 'socks':
-		case 'socks4':
-		case 'socks4a':
-		case 'socks5':
-		case 'socks5h':
-			url = parseURL('http://' + uri[1]) || {};
-
-			config = {
-				label: url.hash ? urldecode(url.hash) : null,
-				type: 'socks',
-				address: url.hostname,
-				port: url.port,
-				username: url.username ? urldecode(url.username) : null,
-				password: url.password ? urldecode(url.password) : null,
-				socks_version: (match(uri[0], /4/)) ? '4' : '5'
-			};
-
-			break;
-		case 'ss':
-			/* "Lovely" Shadowrocket format */
-			const ss_suri = split(uri[1], '#');
-			let ss_slabel = '';
-			if (length(ss_suri) <= 2) {
-				if (length(ss_suri) === 2)
-					ss_slabel = '#' + ss_suri[1];
-				if (decodeBase64Str(ss_suri[0]))
-					uri[1] = decodeBase64Str(ss_suri[0]) + ss_slabel;
-			}
-
-			/* Legacy format is not supported, it should be never appeared in modern subscriptions */
-			/* https://github.com/shadowsocks/shadowsocks-org/commit/78ca46cd6859a4e9475953ed34a2d301454f579e */
-
-			/* SIP002 format https://shadowsocks.org/guide/sip002.html */
-			url = parseURL('http://' + uri[1]) || {};
-
-			let ss_userinfo = {};
-			if (url.username && url.password)
-				/* User info encoded with URIComponent */
-				ss_userinfo = [url.username, urldecode(url.password)];
-			else if (url.username)
-				/* User info encoded with base64 */
-				ss_userinfo = split(decodeBase64Str(urldecode(url.username)), ':', 2);
-
-			let ss_plugin, ss_plugin_opts;
-			if (url.search && url.searchParams.plugin) {
-				const ss_plugin_info = split(url.searchParams.plugin, ';', 2);
-				ss_plugin = ss_plugin_info[0];
-				if (ss_plugin === 'simple-obfs')
-					/* Fix non-standard plugin name */
-					ss_plugin = 'obfs-local';
-				ss_plugin_opts = ss_plugin_info[1];
-			}
-
-			config = {
-				label: url.hash ? urldecode(url.hash) : null,
-				type: 'shadowsocks',
-				address: url.hostname,
-				port: url.port,
-				shadowsocks_encrypt_method: ss_userinfo[0],
-				password: ss_userinfo[1],
-				shadowsocks_plugin: ss_plugin,
-				shadowsocks_plugin_opts: ss_plugin_opts
-			};
-
-			break;
-		case 'trojan':
-			/* https://p4gefau1t.github.io/trojan-go/developer/url/ */
-			url = parseURL('http://' + uri[1]) || {};
-			params = url.searchParams || {};
-
-			config = {
-				label: url.hash ? urldecode(url.hash) : null,
-				type: 'trojan',
-				address: url.hostname,
-				port: url.port,
-				password: urldecode(url.username),
-				transport: (params.type !== 'tcp') ? params.type : null,
-				tls: '1',
-				tls_sni: params.sni
-			};
-			switch(params.type) {
-			case 'grpc':
-				config.grpc_servicename = params.serviceName;
-				break;
-			case 'ws':
-				config.ws_host = params.host ? urldecode(params.host) : null;
-				config.ws_path = params.path ? urldecode(params.path) : null;
-				if (config.ws_path && match(config.ws_path, /\?ed=/)) {
-					config.websocket_early_data_header = 'Sec-WebSocket-Protocol';
-					config.websocket_early_data = split(config.ws_path, '?ed=')[1];
-					config.ws_path = split(config.ws_path, '?ed=')[0];
-				}
-				break;
-			}
-
-			break;
-		case 'tuic':
-			/* https://github.com/daeuniverse/dae/discussions/182 */
-			url = parseURL('http://' + uri[1]) || {};
-			params = url.searchParams || {};
-
-			if (!sing_features.with_quic) {
-				log(sprintf('Skipping unsupported %s node: %s.', uri[0], urldecode(url.hash) || url.hostname));
-				log(sprintf('Please rebuild sing-box with %s support!', 'QUIC'));
-
-				return null;
-			}
-
-			config = {
-				label: url.hash ? urldecode(url.hash) : null,
-				type: 'tuic',
-				address: url.hostname,
-				port: url.port,
-				uuid: url.username,
-				password: url.password ? urldecode(url.password) : null,
-				tuic_congestion_control: params.congestion_control,
-				tuic_udp_relay_mode: params.udp_relay_mode,
-				tls: '1',
-				tls_sni: params.sni,
-				tls_alpn: params.alpn ? split(urldecode(params.alpn), ',') : null,
-			};
-
-			break;
-		case 'vless':
-			/* https://github.com/XTLS/Xray-core/discussions/716 */
-			url = parseURL('http://' + uri[1]) || {};
-			params = url.searchParams || {};
-
-			/* Unsupported protocol */
-			if (params.type === 'kcp') {
-				log(sprintf('Skipping sunsupported %s node: %s.', uri[0], urldecode(url.hash) || url.hostname));
-				return null;
-			} else if (params.type === 'quic' && ((params.quicSecurity && params.quicSecurity !== 'none') || !sing_features.with_quic)) {
-				log(sprintf('Skipping sunsupported %s node: %s.', uri[0], urldecode(url.hash) || url.hostname));
-				if (!sing_features.with_quic)
-					log(sprintf('Please rebuild sing-box with %s support!', 'QUIC'));
-
-				return null;
-			}
-
-			config = {
-				label: url.hash ? urldecode(url.hash) : null,
-				type: 'vless',
-				address: url.hostname,
-				port: url.port,
-				uuid: url.username,
-				transport: (params.type !== 'tcp') ? params.type : null,
-				tls: (params.security in ['tls', 'xtls', 'reality']) ? '1' : '0',
-				tls_sni: params.sni,
-				tls_alpn: params.alpn ? split(urldecode(params.alpn), ',') : null,
-				tls_reality: (params.security === 'reality') ? '1' : '0',
-				tls_reality_public_key: params.pbk ? urldecode(params.pbk) : null,
-				tls_reality_short_id: params.sid,
-				tls_utls: sing_features.with_utls ? params.fp : null,
-				vless_flow: (params.security in ['tls', 'reality']) ? params.flow : null
-			};
-			switch(params.type) {
-			case 'grpc':
-				config.grpc_servicename = params.serviceName;
-				break;
-			case 'http':
-			case 'tcp':
-				if (params.type === 'http' || params.headerType === 'http') {
-					config.http_host = params.host ? split(urldecode(params.host), ',') : null;
-					config.http_path = params.path ? urldecode(params.path) : null;
-				}
-				break;
-			case 'httpupgrade':
-				config.httpupgrade_host = params.host ? urldecode(params.host) : null;
-				config.http_path = params.path ? urldecode(params.path) : null;
-				break;
-			case 'ws':
-				config.ws_host = params.host ? urldecode(params.host) : null;
-				config.ws_path = params.path ? urldecode(params.path) : null;
-				if (config.ws_path && match(config.ws_path, /\?ed=/)) {
-					config.websocket_early_data_header = 'Sec-WebSocket-Protocol';
-					config.websocket_early_data = split(config.ws_path, '?ed=')[1];
-					config.ws_path = split(config.ws_path, '?ed=')[0];
-				}
-				break;
-			}
-
-			break;
-		case 'vmess':
-			/* "Lovely" shadowrocket format */
-			if (match(uri, /&/)) {
-				log(sprintf('Skipping unsupported %s format.', uri[0]));
-				return null;
-			}
-
-			/* https://github.com/2dust/v2rayN/wiki/Description-of-VMess-share-link */
+function compileFilters() {
+	let patterns = [], seen = {};
+	if (filter_mode !== 'disabled') {
+		for (let keyword in filter_keywords) {
+			if (seen[keyword])
+				continue;
+			seen[keyword] = true;
 			try {
-				uri = json(decodeBase64Str(uri[1])) || {};
-			} catch(e) {
-				log(sprintf('Skipping unsupported %s format.', uri[0]));
-				return null;
+				push(patterns, regexp(keyword));
+			} catch (e) {
+				log('Ignoring an invalid subscription filter expression.');
+			}
+		}
+	}
+	return patterns;
+}
+
+const filters = compileFilters();
+
+function filter_check(name) {
+	if (isEmpty(name) || filter_mode === 'disabled' || !length(filter_keywords))
+		return false;
+
+	for (let pattern in filters)
+		if (match(name, pattern))
+			return filter_mode !== 'whitelist';
+	return filter_mode === 'whitelist';
+}
+
+function values_equal(left, right) {
+	if (left in [null, '', 'nil'] && right in [null, '', 'nil'])
+		return true;
+	return sprintf('%J', left) === sprintf('%J', right);
+}
+
+function fetchSubscription(url, ua, proxyUrl) {
+	if (!url || type(url) !== 'string')
+		return { error: 'invalid URL' };
+
+	if (!ua)
+		ua = 'homeproxy';
+
+	const maxSize = 4 * 1024 * 1024;
+	const proxyArg = proxyUrl ? `--proxy ${shellQuote(proxyUrl)} ` : '';
+	const dir = mkdtemp(RUN_DIR + '/subscription.XXXXXX');
+	if (!dir)
+		return { error: 'failed to prepare download directory' };
+	const path = dir + '/download';
+	const exitcode = system(
+		`/usr/bin/curl -fsSL --compressed --retry 3 --retry-all-errors --retry-delay 1 ` +
+		`--connect-timeout 10 --max-time 60 --max-filesize ${maxSize} ` +
+		`${proxyArg}-A ${shellQuote(ua)} -o ${shellQuote(path)} -- ${shellQuote(url)} 2>/dev/null`
+	);
+	const output = exitcode === 0 ? readfile(path, maxSize + 1) : null;
+	unlink(path);
+	rmdir(dir);
+	if (exitcode === 63 || length(output) > maxSize)
+		return { error: 'response exceeds 4 MiB' };
+	if (exitcode !== 0)
+		return { error: sprintf('curl exit %d', exitcode) };
+	if (output === null)
+		return { error: 'failed to read response' };
+	if (isBinary(output))
+		return { error: 'response is not text' };
+	const content = trim(output);
+	return content ? { content } : { error: 'empty response' };
+};
+function collectSubscriptions() {
+	const seen_urls = {};
+	for (let configured_url in subscription_urls) {
+		const url = replace(configured_url, /#.*$/, '');
+		const source = subscription_origin(url);
+		if (seen_urls[url]) {
+			log(sprintf('Skipping duplicate subscription %s.', source));
+			continue;
+		}
+		seen_urls[url] = true;
+		const groupHash = md5(url);
+		node_cache[groupHash] = {};
+		const seen_configs = {};
+		reconcile_group[groupHash] = false;
+		log_node_detail(sprintf('%s Subscription %s', getTime(), source));
+
+		try {
+			const response = fetchSubscription(url, user_agent, update_proxy);
+			if (response.error) {
+				const reason = sprintf('Download failed (%s). Existing nodes preserved.', response.error);
+				log(sprintf('Subscription %s: %s', source, reason));
+				log_node_detail('  ' + reason);
+				continue;
 			}
 
-			if (uri.v != '2') {
-				log(sprintf('Skipping unsupported %s format.', uri[0]));
-				return null;
-			/* Unsupported protocol */
-			} else if (uri.net === 'kcp') {
-				log(sprintf('Skipping unsupported %s node: %s.', uri[0], uri.ps || uri.add));
-				return null;
-			} else if (uri.net === 'quic' && ((uri.type && uri.type !== 'none') || uri.path || !sing_features.with_quic)) {
-				log(sprintf('Skipping unsupported %s node: %s.', uri[0], uri.ps || uri.add));
-				if (!sing_features.with_quic)
-					log(sprintf('Please rebuild sing-box with %s support!', 'QUIC'));
+			const nodes = decodeSubscription(response.content, true);
 
-				return null;
-			}
-			/*
-			 * https://www.v2fly.org/config/protocols/vmess.html#vmess-md5-%E8%AE%A4%E8%AF%81%E4%BF%A1%E6%81%AF-%E6%B7%98%E6%B1%B0%E6%9C%BA%E5%88%B6
-			 * else if (uri.aid && int(uri.aid) !== 0) {
-			 * 	log(sprintf('Skipping unsupported %s node: %s.', uri[0], uri.ps || uri.add));
-			 * 	return null;
-			 * }
-			 */
+			let count = 0, invalid = 0, filtered = 0, duplicate = 0;
+			node_rejections = {};
+			const label_occurrences = {};
+			let position = 0;
+			for (let node in nodes) {
+				position++;
+				node_rejection = null;
+				try {
+					let config;
+					if (!isEmpty(node))
+						config = parseSubscriptionNode(node, sing_features, reject_node);
+					if (isEmpty(config)) {
+						invalid++;
+						const label = type(node) === 'object' && (node.name || node.remarks);
+						log_node_detail(sprintf('  Invalid entry #%d%s: %s.', position,
+							label ? ' (' + substr(sprintf('%s', label), 0, 160) + ')' : '',
+							node_rejection || 'unsupported or invalid node'));
+						continue;
+					}
+					config.tls_utls = realityFingerprint(config, sing_features.with_utls);
 
-			config = {
-				label: uri.ps ? urldecode(uri.ps) : null,
-				type: 'vmess',
-				address: uri.add,
-				port: uri.port,
-				uuid: uri.id,
-				vmess_alterid: uri.aid,
-				vmess_encrypt: uri.scy || 'auto',
-				vmess_global_padding: '1',
-				transport: (uri.net !== 'tcp') ? uri.net : null,
-				tls: (uri.tls === 'tls') ? '1' : '0',
-				tls_sni: uri.sni || uri.host,
-				tls_alpn: uri.alpn ? split(uri.alpn, ',') : null,
-				tls_utls: sing_features.with_utls ? uri.fp : null
-			};
-			switch (uri.net) {
-			case 'grpc':
-				config.grpc_servicename = uri.path;
-				break;
-			case 'h2':
-			case 'tcp':
-				if (uri.net === 'h2' || uri.type === 'http') {
-					config.transport = 'http';
-					config.http_host = uri.host ? split(uri.host, ',') : null;
-					config.http_path = uri.path;
+					const label = config.label;
+					config.label = null;
+					const confHash = md5(sprintf('%J', config));
+					config.label = label;
+
+					if (filter_check(config.label)) {
+						filtered++;
+						log_node_detail('  Filtered: ' + describe_node(config));
+					} else if (seen_configs[confHash]) {
+						duplicate++;
+						log_node_detail('  Duplicate: ' + describe_node(config));
+					} else {
+						const occurrence = (label_occurrences[label] || 0) + 1;
+						label_occurrences[label] = occurrence;
+						const nameHash = md5(groupHash + ':' + label +
+							(occurrence > 1 ? ':' + occurrence : ''));
+
+						if (node_cache[groupHash][nameHash]) {
+							duplicate++;
+							log_node_detail('  Duplicate: ' + describe_node(config));
+							continue;
+						}
+
+						if (config.tls === '1' && allow_insecure === '1')
+							config.tls_insecure = '1';
+						if (config.type in ['vless', 'vmess'] && isEmpty(config.packet_encoding))
+							config.packet_encoding = packet_encoding;
+
+						config.grouphash = groupHash;
+						config.__section_id = nameHash;
+						push(node_result, config);
+						seen_configs[confHash] = true;
+						node_cache[groupHash][nameHash] = config;
+
+						count++;
+						log_node_detail('  Accepted: ' + describe_node(config));
+					}
+				} catch (e) {
+					invalid++;
+					reject_node('node parsing error');
+					log_node_detail(sprintf('  Invalid entry #%d: node parsing error.', position));
 				}
-				break;
-			case 'httpupgrade':
-				config.httpupgrade_host = uri.host;
-				config.http_path = uri.path;
-				break;
-			case 'ws':
-				config.ws_host = uri.host;
-				config.ws_path = uri.path;
-				if (config.ws_path && match(config.ws_path, /\?ed=/)) {
-					config.websocket_early_data_header = 'Sec-WebSocket-Protocol';
-					config.websocket_early_data = split(config.ws_path, '?ed=')[1];
-					config.ws_path = split(config.ws_path, '?ed=')[0];
-				}
-				break;
 			}
+			reconcile_group[groupHash] = invalid === 0;
 
-			break;
+			const reasons = map(keys(node_rejections), (reason) => sprintf('%s: %d', reason, node_rejections[reason]));
+			const summary = sprintf('%d/%d accepted, %d invalid, %d filtered, %d duplicate.%s%s',
+				count, length(nodes), invalid, filtered, duplicate,
+				length(reasons) ? ' Reasons: ' + join(', ', reasons) + '.' : '',
+				!count || invalid ? ' Preserving unmatched nodes.' : '');
+			log(sprintf('Subscription %s: %s', source, summary));
+			log_node_detail('  ' + summary);
+			log_node_detail('');
+		} catch (e) {
+			log_error(sprintf('Failed to process subscription %s', source), e);
+			log_node_detail('  Failed to process subscription. Existing unmatched nodes preserved.');
 		}
 	}
 
-	if (!isEmpty(config)) {
-		if (config.address)
-			config.address = replace(config.address, /\[|\]/g, '');
-
-		if (!validation('host', config.address) || !validation('port', config.port)) {
-			log(sprintf('Skipping invalid %s node: %s.', config.type, config.label || 'NULL'));
-			return null;
-		} else if (!config.label)
-			config.label = (validation('ip6addr', config.address) ?
-				`[${config.address}]` : config.address) + ':' + config.port;
-	}
-
-	return config;
 }
 
 function main() {
-	if (via_proxy !== '1') {
-		log('Stopping service...');
-		service_action('stop');
-	}
-
-	for (let url in subscription_urls) {
-		url = replace(url, /#.*$/, '');
-		const groupHash = md5(url);
-		node_cache[groupHash] = {};
-
-		const res = wGET(url, user_agent);
-		if (isEmpty(res)) {
-			log(sprintf('Failed to fetch resources from %s.', url));
-			continue;
-		}
-
-		let nodes;
-		try {
-			nodes = json(res).servers || json(res);
-
-			/* Shadowsocks SIP008 format */
-			if (nodes[0].server && nodes[0].method)
-				map(nodes, (_, i) => nodes[i].nodetype = 'sip008');
-		} catch(e) {
-			nodes = decodeBase64Str(res);
-			nodes = nodes ? split(trim(replace(nodes, / /g, '_')), '\n') : [];
-		}
-
-		let count = 0;
-		for (let node in nodes) {
-			let config;
-			if (!isEmpty(node))
-				config = parse_uri(node);
-			if (isEmpty(config))
-				continue;
-
-			const label = config.label;
-			config.label = null;
-			const confHash = md5(sprintf('%J', config)),
-			      nameHash = md5(label);
-			config.label = label;
-
-			if (filter_check(config.label))
-				log(sprintf('Skipping blacklist node: %s.', config.label));
-			else if (node_cache[groupHash][confHash] || node_cache[groupHash][nameHash])
-				log(sprintf('Skipping duplicate node: %s.', config.label));
-			else {
-				if (config.tls === '1' && allow_insecure === '1')
-					config.tls_insecure = '1';
-				if (config.type in ['vless', 'vmess'])
-					config.packet_encoding = packet_encoding;
-
-				config.grouphash = groupHash;
-				push(node_result, []);
-				push(node_result[length(node_result)-1], config);
-				node_cache[groupHash][confHash] = config;
-				node_cache[groupHash][nameHash] = config;
-
-				count++;
-			}
-		}
-
-		if (count == 0)
-			log(sprintf('No valid node found in %s.', url));
-		else
-			log(sprintf('Successfully fetched %s nodes of total %s from %s.', count, length(nodes), url));
-	}
-
+	collectSubscriptions();
 	if (isEmpty(node_result)) {
-		log('Failed to update subscriptions: no valid node found.');
-
-		if (via_proxy !== '1') {
-			log('Starting service...');
-			service_action('start');
-		}
-
+		log('No usable subscription nodes found. Existing configuration preserved.');
+		log_node_detail('No usable subscription nodes found. Existing configuration preserved.');
 		return false;
 	}
 
-	let added = 0, removed = 0;
+	const incoming_sections = {};
+	for (let node in node_result)
+		incoming_sections[node.__section_id] = true;
+	const label_state = synchronizeNodeLabels(uci, uciconfig, (cfg) => {
+		const cached_group = cfg.grouphash ? node_cache[cfg.grouphash] : null;
+		const preserving_node = !cfg.grouphash || (cached_group &&
+			(length(cached_group) === 0 || reconcile_group[cfg.grouphash] !== true));
+		const incoming_subscription_node = cfg.grouphash && incoming_sections[cfg['.name']];
+		return preserving_node && !incoming_subscription_node;
+	});
+	for (let node in node_result)
+		node.label = reserveUniqueLabel(label_state.used, node.label, node.__section_id);
+
+	let added = 0, removed = 0, updated = label_state.changed, save_failed = 0;
+	log_node_detail('Changes to saved nodes:');
 	uci.foreach(uciconfig, ucinode, (cfg) => {
 		/* Nodes created by the user */
 		if (!cfg.grouphash)
 			return null;
 
-		/* Empty object - failed to fetch nodes */
-		if (length(node_cache[cfg.grouphash]) === 0)
-			return null;
-
-		if (!node_cache[cfg.grouphash] || !node_cache[cfg.grouphash][cfg['.name']]) {
+		/* Subscription URL was removed from the configuration. */
+		if (!(cfg.grouphash in node_cache)) {
 			uci.delete(uciconfig, cfg['.name']);
 			removed++;
+			log_node_detail('  Removed (subscription deleted): ' + describe_node(cfg));
+			return null;
+		}
 
-			log(sprintf('Removing node: %s.', cfg.label || cfg['name']));
+		/* Empty object - failed to fetch nodes */
+		const cached_group = node_cache[cfg.grouphash];
+		if (!cached_group || length(cached_group) === 0)
+			return null;
+
+		if (!cached_group[cfg['.name']]) {
+			if (reconcile_group[cfg.grouphash] !== true)
+				return null;
+			uci.delete(uciconfig, cfg['.name']);
+			removed++;
+			log_node_detail('  Removed: ' + describe_node(cfg));
 		} else {
-			map(keys(cfg), (v) => {
-				if (v in node_cache[cfg.grouphash][cfg['.name']])
-					uci.set(uciconfig, cfg['.name'], v, node_cache[cfg.grouphash][cfg['.name']][v]);
-				else
-					uci.delete(uciconfig, cfg['.name'], v);
-			});
-			node_cache[cfg.grouphash][cfg['.name']].isExisting = true;
+			const next = cached_group[cfg['.name']];
+			let changed = false;
+			for (let option in keys(cfg))
+				if (!match(option, /^\./) && !(option in next)) {
+					uci.delete(uciconfig, cfg['.name'], option);
+					changed = true;
+				}
+
+			for (let option in keys(next))
+				if (!match(option, /^__/) && option !== 'isExisting' && !values_equal(cfg[option], next[option])) {
+					uci.set(uciconfig, cfg['.name'], option, next[option]);
+					changed = true;
+				}
+
+			next.isExisting = true;
+			if (changed) {
+				updated++;
+				log_node_detail('  Updated: ' + describe_node(next));
+			}
 		}
 	});
-	for (let nodes in node_result)
-		map(nodes, (node) => {
-			if (node.isExisting)
-				return null;
 
-			const nameHash = md5(node.label);
+	map(node_result, (node) => {
+		if (node.isExisting)
+			return null;
+
+		const nameHash = node.__section_id;
+		try {
 			uci.set(uciconfig, nameHash, 'node');
-			map(keys(node), (v) => uci.set(uciconfig, nameHash, v, node[v]));
+			map(keys(node), (v) => {
+				if (!match(v, /^__/))
+					uci.set(uciconfig, nameHash, v, node[v]);
+			});
 
 			added++;
-			log(sprintf('Adding node: %s.', node.label));
-		});
-	uci.commit(uciconfig);
-
-	let need_restart = (via_proxy !== '1');
-	if (!isEmpty(main_node)) {
-		const first_server = uci.get_first(uciconfig, ucinode);
-		if (first_server) {
-			let main_urltest_nodes;
-			if (main_node === 'urltest') {
-				main_urltest_nodes = filter(uci.get(uciconfig, ucimain, 'main_urltest_nodes'), (v) => {
-					if (!uci.get(uciconfig, v)) {
-						log(sprintf('Node %s is gone, removing from urltest list.', v));
-						return false;
-					}
-					return true;
-				});
-			}
-
-			if ((main_node === 'urltest') ? !length(main_urltest_nodes) : !uci.get(uciconfig, main_node)) {
-				uci.set(uciconfig, ucimain, 'main_node', first_server);
-				uci.commit(uciconfig);
-				need_restart = true;
-
-				log('Main node is gone, switching to the first node.');
-			}
-
-			if (!isEmpty(main_udp_node) && main_udp_node !== 'same') {
-				let main_udp_urltest_nodes;
-				if (main_udp_node === 'urltest') {
-					main_udp_urltest_nodes = filter(uci.get(uciconfig, ucimain, 'main_udp_urltest_nodes'), (v) => {
-						if (!uci.get(uciconfig, v)) {
-							log(sprintf('Node %s is gone, removing from urltest list.', v));
-							return false;
-						}
-						return true;
-					});
-				}
-
-				if ((main_udp_node === 'urltest') ? !length(main_udp_urltest_nodes) : !uci.get(uciconfig, main_udp_node)) {
-					uci.set(uciconfig, ucimain, 'main_udp_node', first_server);
-					uci.commit(uciconfig);
-					need_restart = true;
-
-					log('Main UDP node is gone, switching to the first node.');
-				}
-			}
-		} else {
-			uci.set(uciconfig, ucimain, 'main_node', 'nil');
-			uci.set(uciconfig, ucimain, 'main_udp_node', 'nil');
-			uci.commit(uciconfig);
-			need_restart = true;
-
-			log('No available node, disable tproxy.');
+			log_node_detail('  Added: ' + describe_node(node));
+		} catch (e) {
+			uci.delete(uciconfig, nameHash);
+			save_failed++;
+			log_node_detail('  Write failed: ' + describe_node(node));
 		}
-	}
+	});
 
-	if (need_restart) {
-		log('Restarting service...');
-		service_action('stop');
-		service_action('start');
-	}
+	reconcileUrltestNodes(uci, uciconfig, (message) => log(message));
 
-	log(sprintf('%s nodes added, %s removed.', added, removed));
-	log('Successfully updated subscriptions.');
+	const config_changed = !isEmpty(uci.changes(uciconfig));
+	if (save_failed) {
+		log('Failed to stage all subscription nodes. Existing configuration preserved.');
+		return false;
+	}
+	if (!config_changed) {
+		log(sprintf('Subscription configuration is unchanged (%d node writes failed).', save_failed));
+		log_node_detail('  No changes saved.');
+		return;
+	}
+	if (uci.commit(uciconfig) !== true) {
+		log('Failed to save subscription changes to UCI.');
+		log_node_detail('  Failed to save changes.');
+		return false;
+	}
+	log(sprintf('Saved subscriptions: %d added, %d updated, %d removed, %d node writes failed.',
+		added, updated, removed, save_failed));
+	log_node_detail(sprintf('Saved: %d added, %d updated, %d removed, %d node writes failed.',
+		added, updated, removed, save_failed));
+	if (!service_running) {
+		log('Saved changes will be applied when HomeProxy starts.');
+		log_node_detail('Saved changes will be applied when HomeProxy starts.');
+		return;
+	}
+	if (system('/etc/init.d/homeproxy reload >/dev/null 2>&1') !== 0) {
+		log('Saved subscription changes, but the service could not apply them. See the service log.');
+		log_node_detail('Saved subscription changes, but the service could not apply them.');
+		return false;
+	}
+	log('Subscription changes applied to HomeProxy.');
+	log_node_detail('Subscription changes applied to HomeProxy.');
 }
 
-if (!isEmpty(subscription_urls))
-	try {
-		call(main);
-	} catch(e) {
-		log('[FATAL ERROR] An error occurred during updating subscriptions:');
-		log(sprintf('%s: %s', e.type, e.message));
-		log(e.stacktrace[0].context);
-
-		log('Restarting service...');
-		service_action('stop');
-		service_action('start');
-	}
+if (isEmpty(subscription_urls)) {
+	log('No subscription URLs configured.');
+	log_node_detail('No subscription URLs configured.');
+	exit(0);
+}
+log_node_detail(sprintf('%s Subscription update started (%s).', getTime(), getenv('HOMEPROXY_UPDATE_SOURCE') || 'manual'));
+let failed;
+try {
+	failed = main() === false;
+} catch (e) {
+	log_error('Subscription update failed', e);
+	failed = true;
+}
+log_node_detail(sprintf('%s Subscription update %s.', getTime(), failed ? 'failed' : 'completed'));
+node_log?.close();
+exit(failed ? 1 : 0);

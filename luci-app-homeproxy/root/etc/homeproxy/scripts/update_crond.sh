@@ -5,8 +5,9 @@
 
 SCRIPTS_DIR="/etc/homeproxy/scripts"
 
-for i in "china_ip4" "china_ip6" "gfw_list" "china_list"; do
-	"$SCRIPTS_DIR"/update_resources.sh "$i"
-done
+export HOMEPROXY_UPDATE_SOURCE=scheduled
+"$SCRIPTS_DIR"/update_resources.sh
 
-"$SCRIPTS_DIR"/update_subscriptions.uc
+if [ -n "$(uci -q get homeproxy.subscription.subscription_url)" ]; then
+	"$SCRIPTS_DIR"/update_subscriptions.sh
+fi
