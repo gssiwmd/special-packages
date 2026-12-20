@@ -46,7 +46,7 @@ git clone --depth 1 https://github.com/Openwrt-Passwall/openwrt-passwall && cpdi
 git clone --depth 1 https://github.com/Openwrt-Passwall/openwrt-passwall-packages && cpdir openwrt-passwall-packages
 
 # 3. homeproxy
-it clone -b master --depth 1 https://github.com/immortalwrt/homeproxy luci-app-homeproxy \
+git clone -b master --depth 1 https://github.com/immortalwrt/homeproxy luci-app-homeproxy \
   && rm -rf ./luci-app-homeproxy/.git ./luci-app-homeproxy/.github
 
 # 3. OpenClash
